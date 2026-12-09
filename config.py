@@ -1,0 +1,26 @@
+"""Application configuration loaded from environment variables."""
+
+from functools import lru_cache
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    DATABASE_URL: str = ""
+    MONGO_URI: str = ""
+    MONGO_DB_NAME: str = "virtual_ai_office"
+    GEMINI_API_KEY: str = ""
+    WEBHOOK_SECRET: str = "dev-webhook-secret"
+    TELEGRAM_BOT_TOKEN: str = ""
+    TELEGRAM_CHAT_ID: str = ""
+    FRONTEND_URL: str = "http://localhost:5173"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
