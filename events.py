@@ -159,3 +159,33 @@ async def log_agent_event(
     assert serialized is not None
     await ws_manager.broadcast("agent_log", serialized)
     return serialized
+
+
+async def send_team_message(
+    from_agent: str,
+    to_agent: str,
+    topic: str,
+    content: str,
+    mission_id: str | None = None,
+) -> dict[str, Any]:
+    assert db_manager.db is not None
+    doc = {
+        "from_agent": from_agent,
+        "to_agent": to_agent,
+        "topic": topic,
+        "content": content,
+        "mission_id": mission_id,
+        "created_at": datetime.now(timezone.utc),
+    }
+    res = await db_manager.db.team_messages.insert_one(doc)
+    doc["_id"] = res.inserted_id
+    serialized = serialize_doc(doc)
+    assert serialized is not None
+    await ws_manager.broadcast("team_message", serialized)
+    return serialized
+
+
+async def get_active_mission() -> dict[str, Any] | None:
+    assert db_manager.db is not None
+    missions = await db_manager.db.missions.find({"status": "active"}).sort("created_at", -1).limit(1).to_list(length=1)
+    return serialize_doc(missions[0]) if missions else None

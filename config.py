@@ -18,6 +18,11 @@ class Settings(BaseSettings):
     WEBHOOK_SECRET: str = "dev-webhook-secret"
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_CHAT_ID: str = ""
+    WHATSAPP_PHONE: str = ""
+    CALLMEBOT_API_KEY: str = ""
+    WHATSAPP_CLOUD_TOKEN: str = ""
+    WHATSAPP_PHONE_NUMBER_ID: str = ""
+    WHATSAPP_TO_NUMBER: str = ""
     FRONTEND_URL: str = "http://localhost:5173"
 
 

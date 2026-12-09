@@ -1,4 +1,4 @@
-"""Gemini API (`google-genai`) structured JSON scorer, scam filter, and MVP spec writer + mock fallback."""
+"""Gemini API (`google-genai`) structured JSON brain for VedaVerse multi-agent intelligence & collaboration."""
 
 from __future__ import annotations
 
@@ -18,6 +18,41 @@ try:
     HAS_GENAI = True
 except ImportError:
     HAS_GENAI = False
+
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+AGENT_PERSONAS: dict[str, dict[str, str]] = {
+    "pain_point_hunter": {
+        "name": "Aria",
+        "role": "Pain-Point Hunter",
+        "focus": "Finding recurring user complaints, workflow bottlenecks, and high-intent software needs on Reddit/forums.",
+    },
+    "marketplace_map": {
+        "name": "Leo",
+        "role": "Marketplace Mapper",
+        "focus": "Mapping problems to RapidAPI, Chrome Web Store, Shopify, or Gumroad with optimal INR/USD pricing tiers.",
+    },
+    "product_spec_agent": {
+        "name": "Nova",
+        "role": "Product Spec Architect",
+        "focus": "Designing lean weekend MVP architectures, tech stacks, and SEO marketplace listings.",
+    },
+    "gig_market_radar": {
+        "name": "Zane",
+        "role": "Gig & Market Radar",
+        "focus": "Spotting quick-cash micro-gigs, freelance automation leads, and alert-only market trends.",
+    },
+    "revenue_monitor": {
+        "name": "Maya",
+        "role": "Revenue & Uptime Ops",
+        "focus": "Tracking live product uptime, MRR growth, and payment webhook reliability.",
+    },
+    "manager_agent": {
+        "name": "Atlas",
+        "role": "ROI Manager",
+        "focus": "Filtering scams/high-support work, scoring 0-10 ROI, and coordinating the 6-agent VedaVerse team.",
+    },
+}
 
 
 class OpportunityEvaluation(BaseModel):
@@ -47,6 +82,18 @@ class GeneratedSpecSchema(BaseModel):
     seo_listing_description: str
 
 
+class TeamCollaborationSchema(BaseModel):
+    aria_insight: str = Field(description="1-2 crisp sentences from Aria (Pain-Point Hunter) grounded in the mission and pain points.")
+    leo_strategy: str = Field(description="1-2 crisp sentences from Leo (Marketplace Mapper) recommending marketplace & pricing.")
+    zane_radar: str = Field(description="1-2 crisp sentences from Zane (Gig & Market Radar) on quick-cash or market timing.")
+    maya_ops: str = Field(description="1-2 crisp sentences from Maya (Revenue Ops) on deployment, uptime & monetization readiness.")
+    atlas_decision: str = Field(description="2-3 crisp sentences from Atlas (ROI Manager) synthesizing the team's final action plan for the founder.")
+    proposed_opportunity: Optional[OpportunityEvaluation] = Field(
+        default=None,
+        description="A concrete new zero-dependency product opportunity tailored to the user's mission goal, if the mission asks for new ideas or a specific niche.",
+    )
+
+
 class LLMBrain:
     def __init__(self) -> None:
         self._client: Optional[Any] = None
@@ -60,16 +107,23 @@ class LLMBrain:
             self._client = genai.Client(api_key=api_key)
         return self._client
 
-    async def evaluate_pain_point(self, raw_title: str, raw_body: str, source: str) -> dict[str, Any]:
+    async def evaluate_pain_point(
+        self,
+        raw_title: str,
+        raw_body: str,
+        source: str,
+        mission_focus: str = "",
+    ) -> dict[str, Any]:
         client = self._get_client()
         if client is None:
             return self._mock_evaluate(raw_title, raw_body, source)
 
-        prompt = f"""You are the Manager AI of a Zero-Dependency Autonomous Product Studio.
+        mission_clause = f"\nActive Founder Mission Focus: {mission_focus}\nBoost ROI score slightly (+0.5 to +1.0) if it aligns well with this mission.\n" if mission_focus else ""
+        prompt = f"""You are Atlas, the ROI Manager of VedaVerse — an Autonomous Product Studio.
 Evaluate this user complaint / post from {source} and decide if it can be turned into a
 "Build Once, Sell Automatically" digital product on a built-in-traffic marketplace
 (RapidAPI, Chrome Web Store, Shopify App Store, Gumroad, or Notion Marketplace).
-
+{mission_clause}
 Reject (is_valid_zero_dependency=false) if it is:
 - A scam, spam, get-rich-quick scheme, or trading signal pitch
 - High-touch consulting/agency work or requires 24/7 human customer support
@@ -80,7 +134,7 @@ Post Details: {raw_body[:1200]}
 """
         try:
             response = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
+                model=GEMINI_MODEL,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
@@ -103,7 +157,7 @@ Post Details: {raw_body[:1200]}
         if client is None:
             return self._mock_spec(opportunity)
 
-        prompt = f"""You are a Principal Product Architect.
+        prompt = f"""You are Nova, Principal Product Architect at VedaVerse.
 Create a complete Weekend MVP Blueprint & SEO Marketplace Listing for this approved zero-dependency product opportunity:
 
 Title: {opportunity.get('title')}
@@ -118,7 +172,7 @@ Requirements:
 """
         try:
             response = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
+                model=GEMINI_MODEL,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
@@ -130,6 +184,102 @@ Requirements:
         except Exception as exc:
             logger.warning("Gemini generate_mvp_spec failed (%s); using mock fallback.", exc)
             return self._mock_spec(opportunity)
+
+    async def run_team_collaboration(
+        self,
+        mission_goal: str,
+        opportunities: list[dict[str, Any]],
+        quick_leads: list[dict[str, Any]],
+        live_products: list[dict[str, Any]],
+        stats: dict[str, Any],
+    ) -> dict[str, Any]:
+        client = self._get_client()
+        if client is None:
+            return self._mock_collaboration(mission_goal, opportunities, stats)
+
+        opp_summary = "\n".join(
+            f"- [{o.get('marketplace')}] {o.get('title')} (ROI {o.get('roi_score')}/10, status={o.get('status')})"
+            for o in opportunities[:6]
+        ) or "- No opportunities yet"
+        lead_summary = "\n".join(
+            f"- [{q.get('category')}] {q.get('title')} ({q.get('estimated_value')})"
+            for q in quick_leads[:4]
+        ) or "- No quick leads yet"
+
+        prompt = f"""You are orchestrating a live Team Sync at the Central Meeting Table of VedaVerse (an autonomous AI product, coding, graphics/VR & gaming studio).
+The founder gave this directive/mission:
+"{mission_goal}"
+
+Current Office State:
+- Live MRR: ₹{stats.get('mrr_inr', 0)} | Total Sales: {stats.get('sales_count', 0)} | Live Products: {len(live_products)}
+- Top Opportunities:
+{opp_summary}
+- Quick-Cash & Market Radar:
+{lead_summary}
+
+Have Aria, Leo, Zane, Maya, and Atlas collaborate concisely and concretely on the founder's mission.
+If the mission asks to find/build a product in a specific niche (or if opportunities are sparse), also populate `proposed_opportunity` with a realistic, zero-dependency, build-once-sell-automatically digital product idea matching the founder's goal!
+"""
+        try:
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=TeamCollaborationSchema,
+                    temperature=0.45,
+                ),
+            )
+            data = json.loads(response.text)
+            prop = data.get("proposed_opportunity")
+            if isinstance(prop, dict):
+                if prop.get("marketplace") not in {"RapidAPI", "Chrome Web Store", "Shopify", "Gumroad", "Notion"}:
+                    prop["marketplace"] = "Chrome Web Store"
+                if prop.get("support_risk") not in {"low", "medium", "high"}:
+                    prop["support_risk"] = "low"
+            return data
+        except Exception as exc:
+            logger.warning("Gemini run_team_collaboration failed (%s); using mock fallback.", exc)
+            return self._mock_collaboration(mission_goal, opportunities, stats)
+
+    async def answer_agent_chat(
+        self,
+        agent_id: str,
+        user_message: str,
+        context: dict[str, Any],
+    ) -> str:
+        persona = AGENT_PERSONAS.get(agent_id, AGENT_PERSONAS["manager_agent"])
+        client = self._get_client()
+        if client is None:
+            return (
+                f"[{persona['name']} · {persona['role']}] Got your instruction: '{user_message}'. "
+                f"My focus is {persona['focus']} Currently tracking {len(context.get('opportunities', []))} opportunities "
+                f"and ₹{context.get('stats', {}).get('mrr_inr', 0)} MRR."
+            )
+
+        opps = context.get("opportunities", [])[:4]
+        opp_lines = "\n".join(f"- {o.get('title')} ({o.get('marketplace')}, ROI {o.get('roi_score')})" for o in opps)
+        prompt = f"""You are {persona['name']}, the {persona['role']} at VedaVerse.
+Your role focus: {persona['focus']}
+Live studio context:
+- MRR: ₹{context.get('stats', {}).get('mrr_inr', 0)} | Live Products: {len(context.get('live_products', []))}
+- Active Mission: {context.get('active_mission', 'General autonomous product discovery')}
+- Top Opportunities:
+{opp_lines or 'None yet'}
+
+Founder says: "{user_message}"
+
+Reply concisely in 2-4 helpful, action-oriented sentences as {persona['name']}. Reference real studio data when relevant."""
+        try:
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(temperature=0.5),
+            )
+            return (response.text or "").strip()
+        except Exception as exc:
+            logger.warning("Gemini answer_agent_chat failed (%s); using fallback.", exc)
+            return f"{persona['name']} here — I've noted '{user_message}' and am aligning my next scan with the team."
 
     def _mock_evaluate(self, raw_title: str, raw_body: str, source: str) -> dict[str, Any]:
         text = f"{raw_title} {raw_body}".lower()
@@ -216,7 +366,7 @@ Requirements:
                 "Saturday AM: Build core single-purpose engine & verify edge cases locally.",
                 "Saturday PM: Wrap in clean minimal UI + integrate automated marketplace/Lemon Squeezy billing.",
                 "Sunday AM: Create 3 crisp screenshots, 30-sec demo GIF, and SEO-optimized store copy.",
-                "Sunday PM: Submit to marketplace review & add health URL to Virtual AI Office uptime monitor.",
+                "Sunday PM: Submit to marketplace review & add health URL to VedaVerse uptime monitor.",
             ],
             "seo_listing_title": f"{short_name} — Automated {marketplace} Tool (Zero Setup)",
             "seo_listing_description": (
@@ -224,6 +374,32 @@ Requirements:
                 f"Built specifically for founders and operators who want instant, reliable results without bloated SaaS subscriptions. "
                 f"Install in 10 seconds, run with 1 click, and save 5+ hours every week."
             ),
+        }
+
+    def _mock_collaboration(
+        self,
+        mission_goal: str,
+        opportunities: list[dict[str, Any]],
+        stats: dict[str, Any],
+    ) -> dict[str, Any]:
+        top_title = opportunities[0]["title"] if opportunities else "Automated Micro-Utility"
+        return {
+            "aria_insight": f"Analyzed founder mission ('{mission_goal[:60]}') against recent pain points; '{top_title[:50]}' shows strong recurring demand.",
+            "leo_strategy": "Recommend packaging as a self-serve Chrome Web Store / RapidAPI micro-product at ₹399/mo with built-in marketplace search discovery.",
+            "zane_radar": "Spotted matching freelance automation requests that can fund initial distribution while the automated product ships.",
+            "maya_ops": f"Current MRR is ₹{stats.get('mrr_inr', 0):.0f}. Uptime monitor and webhook receiver are armed for instant launch tracking.",
+            "atlas_decision": f"Team consensus: prioritize '{top_title[:55]}' for this weekend's build sprint and auto-draft the MVP spec with Nova.",
+            "proposed_opportunity": {
+                "is_valid_zero_dependency": True,
+                "rejection_reason": "",
+                "title": f"VedaVerse Sprint: {mission_goal[:52]}",
+                "pain_point": f"Founders & creators need a zero-setup, automated tool addressing: {mission_goal[:160]}",
+                "marketplace": "Chrome Web Store",
+                "pricing_tier": "₹399/mo or ₹999 lifetime",
+                "roi_score": 8.7,
+                "support_risk": "low",
+                "zero_dependency_reason": "Self-serve digital product with automated license verification and zero manual support.",
+            },
         }
 
 

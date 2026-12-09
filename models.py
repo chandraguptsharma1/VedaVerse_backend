@@ -116,3 +116,37 @@ class AgentLog(BaseModel):
 
 class OpportunityPatch(BaseModel):
     status: Literal["approved", "dismissed"]
+
+
+class TeamMessage(BaseModel):
+    id: Optional[str] = None
+    from_agent: str
+    to_agent: str = "all"
+    topic: str = "sync"
+    content: str
+    mission_id: Optional[str] = None
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class MissionDirective(BaseModel):
+    id: Optional[str] = None
+    goal: str
+    status: Literal["active", "completed", "archived"] = "active"
+    summary: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class MissionCreate(BaseModel):
+    goal: str
+    run_sync: bool = True
+
+
+class CollaborateRequest(BaseModel):
+    mission_id: Optional[str] = None
+    topic: Optional[str] = None
+    auto_generate_spec: bool = True
+
+
+class AgentAskRequest(BaseModel):
+    message: str
+

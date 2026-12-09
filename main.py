@@ -13,15 +13,24 @@ from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocke
 from fastapi.middleware.cors import CORSMiddleware
 
 from agents.gig_market_radar import run_gig_market_radar
-from agents.manager_agent import run_manager_agent
+from agents.manager_agent import run_manager_agent, run_team_meeting_sync
 from agents.marketplace_map import run_marketplace_map
 from agents.pain_point_hunter import run_pain_point_hunter
 from agents.product_spec_agent import generate_spec_for_opportunity, run_product_spec_agent
 from agents.revenue_monitor import check_all_live_products, compute_revenue_stats, record_revenue_event
 from config import get_settings
 from database import db_manager, serialize_doc
-from events import seed_default_agents, set_agent_state, ws_manager
-from models import AgentStatus, LiveProductCreate, OpportunityPatch
+from events import get_active_mission, log_agent_event, seed_default_agents, send_team_message, set_agent_state, ws_manager
+from llm_brain import llm_brain
+from notifier import send_telegram_alert
+from models import (
+    AgentAskRequest,
+    AgentStatus,
+    CollaborateRequest,
+    LiveProductCreate,
+    MissionCreate,
+    OpportunityPatch,
+)
 from scheduler import start_scheduler, stop_scheduler
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -98,6 +107,8 @@ async def get_office_state() -> dict[str, Any]:
     live_products = await db_manager.db.live_products.find().sort("created_at", -1).limit(30).to_list(length=30)
     revenue_events = await db_manager.db.revenue_events.find().sort("created_at", -1).limit(25).to_list(length=25)
     logs = await db_manager.db.agent_logs.find().sort("created_at", -1).limit(35).to_list(length=35)
+    team_messages = await db_manager.db.team_messages.find().sort("created_at", -1).limit(30).to_list(length=30)
+    missions = await db_manager.db.missions.find().sort("created_at", -1).limit(10).to_list(length=10)
     stats = await compute_revenue_stats()
 
     return {
@@ -108,6 +119,8 @@ async def get_office_state() -> dict[str, Any]:
         "live_products": [serialize_doc(p) for p in live_products],
         "revenue_events": [serialize_doc(r) for r in revenue_events],
         "agent_logs": [serialize_doc(l) for l in logs],
+        "team_messages": [serialize_doc(m) for m in team_messages],
+        "missions": [serialize_doc(m) for m in missions],
         "stats": stats,
     }
 
@@ -147,6 +160,102 @@ async def toggle_agent(agent_id: str) -> dict[str, Any]:
     else:
         updated = await set_agent_state(agent_id, AgentStatus.IDLE, "Resumed at workstation")
     return {"status": "ok", "agent": updated}
+
+
+@app.get("/api/missions")
+async def list_missions() -> dict[str, Any]:
+    assert db_manager.db is not None
+    missions = await db_manager.db.missions.find().sort("created_at", -1).limit(15).to_list(length=15)
+    team_messages = await db_manager.db.team_messages.find().sort("created_at", -1).limit(30).to_list(length=30)
+    return {
+        "missions": [serialize_doc(m) for m in missions],
+        "team_messages": [serialize_doc(m) for m in team_messages],
+    }
+
+
+@app.post("/api/missions")
+async def create_mission(payload: MissionCreate) -> dict[str, Any]:
+    assert db_manager.db is not None
+    goal = payload.goal.strip()
+    if not goal:
+        raise HTTPException(status_code=400, detail="Mission goal cannot be empty")
+
+    doc = {
+        "goal": goal,
+        "status": "active",
+        "summary": "",
+        "created_at": datetime.now(timezone.utc),
+    }
+    res = await db_manager.db.missions.insert_one(doc)
+    doc["_id"] = res.inserted_id
+    serialized = serialize_doc(doc)
+    assert serialized is not None
+
+    await ws_manager.broadcast("mission_created", serialized)
+    await send_team_message("founder", "all", "mission", f"New Founder Mission: {goal}", mission_id=serialized["id"])
+    await log_agent_event("manager_agent", f"New mission received from Founder: '{goal[:65]}'", level="info")
+
+    if payload.run_sync:
+        asyncio.create_task(run_team_meeting_sync(mission_goal=goal, mission_id=serialized["id"]))
+
+    return {"status": "ok", "mission": serialized}
+
+
+@app.post("/api/agents/collaborate")
+async def trigger_team_collaboration(payload: CollaborateRequest | None = None) -> dict[str, Any]:
+    body = payload or CollaborateRequest()
+    asyncio.create_task(
+        run_team_meeting_sync(
+            mission_goal=body.topic,
+            mission_id=body.mission_id,
+            auto_generate_spec=body.auto_generate_spec,
+        )
+    )
+    return {"status": "started", "message": "Team Sync convened at Central Meeting Table"}
+
+
+@app.post("/api/agents/{agent_id}/ask")
+async def ask_agent(agent_id: str, body: AgentAskRequest) -> dict[str, Any]:
+    assert db_manager.db is not None
+    agent = await db_manager.db.agent_states.find_one({"agent_id": agent_id})
+    if not agent:
+        raise HTTPException(status_code=404, detail=f"Unknown agent_id: {agent_id}")
+
+    question = body.message.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Message cannot be empty")
+
+    await send_team_message("founder", agent_id, "direct", question)
+
+    opps = [serialize_doc(o) for o in await db_manager.db.opportunities.find().sort("created_at", -1).limit(5).to_list(length=5)]
+    prods = [serialize_doc(p) for p in await db_manager.db.live_products.find().limit(10).to_list(length=10)]
+    active_m = await get_active_mission()
+    stats = await compute_revenue_stats()
+
+    reply = await llm_brain.answer_agent_chat(
+        agent_id=agent_id,
+        user_message=question,
+        context={
+            "opportunities": [o for o in opps if o],
+            "live_products": [p for p in prods if p],
+            "active_mission": active_m.get("goal") if active_m else "",
+            "stats": stats,
+        },
+    )
+    msg = await send_team_message(agent_id, "founder", "reply", reply)
+    await log_agent_event(agent_id, f"Replied to Founder: {reply[:65]}", level="info")
+    return {"status": "ok", "reply": reply, "message": msg}
+
+
+@app.post("/api/notifications/test")
+async def test_notifications() -> dict[str, Any]:
+    sent = await send_telegram_alert(
+        "<b>VedaVerse Studio Alert Test</b>\nYour 6 AI agents are connected and ready to send live updates!"
+    )
+    return {
+        "status": "sent" if sent else "not_configured",
+        "message": "Notification dispatched" if sent else "Set WHATSAPP_PHONE + CALLMEBOT_API_KEY (or Meta/Telegram vars) in .env",
+    }
 
 
 @app.post("/api/opportunities/{opportunity_id}/generate-spec")

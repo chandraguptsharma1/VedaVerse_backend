@@ -9,9 +9,10 @@ from typing import Any, Optional
 from bson import ObjectId
 
 from database import db_manager, serialize_doc
-from events import is_agent_paused, log_agent_event, set_agent_state, ws_manager
+from events import is_agent_paused, log_agent_event, send_team_message, set_agent_state, ws_manager
 from llm_brain import llm_brain
 from models import AgentStatus
+from notifier import send_telegram_alert
 
 
 def _id_query(item_id: str) -> dict[str, Any]:
@@ -68,6 +69,18 @@ async def generate_spec_for_opportunity(opportunity_id: str) -> Optional[dict[st
         agent_id,
         f"Completed Weekend MVP Blueprint: {doc['product_name']} ({doc['marketplace']})",
         level="success",
+    )
+    await send_telegram_alert(
+        f"<b>Weekend MVP Spec Ready</b>\n"
+        f"Product: {doc['product_name']}\n"
+        f"Marketplace: {doc['marketplace']}\n"
+        f"Pricing: {doc['pricing_model']}"
+    )
+    await send_team_message(
+        from_agent=agent_id,
+        to_agent="manager_agent",
+        topic="spec_ready",
+        content=f"Weekend MVP Spec ready for '{doc['product_name']}' ({doc['marketplace']}). Maya, ready to track once deployed.",
     )
     await set_agent_state(agent_id, AgentStatus.IDLE, f"Spec ready: {doc['product_name']}")
     return serialized
