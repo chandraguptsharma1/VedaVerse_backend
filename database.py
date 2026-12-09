@@ -171,6 +171,7 @@ class _PostgresDatabase:
         self.agent_logs = _PostgresCollection(pool, "agent_logs")
         self.team_messages = _PostgresCollection(pool, "team_messages")
         self.missions = _PostgresCollection(pool, "missions")
+        self.media_jobs = _PostgresCollection(pool, "media_jobs")
 
     async def init_schema(self) -> None:
         tables = [
@@ -183,6 +184,7 @@ class _PostgresDatabase:
             "agent_logs",
             "team_messages",
             "missions",
+            "media_jobs",
         ]
         async with self.pool.acquire() as conn:
             for tbl in tables:
@@ -298,6 +300,7 @@ class _InMemoryDatabase:
         self.agent_logs = _InMemoryCollection("agent_logs")
         self.team_messages = _InMemoryCollection("team_messages")
         self.missions = _InMemoryCollection("missions")
+        self.media_jobs = _InMemoryCollection("media_jobs", ["trailer_url"])
 
 
 class DatabaseManager:
@@ -369,6 +372,8 @@ class DatabaseManager:
         await self.db.agent_logs.create_index([("agent_id", ASCENDING)])
         await self.db.team_messages.create_index([("created_at", DESCENDING)])
         await self.db.missions.create_index([("created_at", DESCENDING)])
+        await self.db.media_jobs.create_index("trailer_url", unique=True)
+        await self.db.media_jobs.create_index([("created_at", DESCENDING)])
 
     async def close(self) -> None:
         if self.pg_pool is not None:

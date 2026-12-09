@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from agents.gig_market_radar import run_gig_market_radar
 from agents.manager_agent import run_manager_agent, run_team_meeting_sync
 from agents.marketplace_map import run_marketplace_map
+from agents.media_department import advance_media_job, run_media_department_cycle
 from agents.pain_point_hunter import run_pain_point_hunter
 from agents.product_spec_agent import generate_spec_for_opportunity, run_product_spec_agent
 from agents.revenue_monitor import check_all_live_products, compute_revenue_stats, record_revenue_event
@@ -109,6 +110,7 @@ async def get_office_state() -> dict[str, Any]:
     logs = await db_manager.db.agent_logs.find().sort("created_at", -1).limit(35).to_list(length=35)
     team_messages = await db_manager.db.team_messages.find().sort("created_at", -1).limit(30).to_list(length=30)
     missions = await db_manager.db.missions.find().sort("created_at", -1).limit(10).to_list(length=10)
+    media_jobs = await db_manager.db.media_jobs.find().sort("created_at", -1).limit(15).to_list(length=15)
     stats = await compute_revenue_stats()
 
     return {
@@ -121,6 +123,7 @@ async def get_office_state() -> dict[str, Any]:
         "agent_logs": [serialize_doc(l) for l in logs],
         "team_messages": [serialize_doc(m) for m in team_messages],
         "missions": [serialize_doc(m) for m in missions],
+        "media_jobs": [serialize_doc(j) for j in media_jobs],
         "stats": stats,
     }
 
@@ -256,6 +259,26 @@ async def test_notifications() -> dict[str, Any]:
         "status": "sent" if sent else "not_configured",
         "message": "Notification dispatched" if sent else "Set WHATSAPP_PHONE + CALLMEBOT_API_KEY (or Meta/Telegram vars) in .env",
     }
+
+
+@app.get("/api/media/jobs")
+async def list_media_jobs() -> dict[str, Any]:
+    assert db_manager.db is not None
+    jobs = await db_manager.db.media_jobs.find().sort("created_at", -1).limit(20).to_list(length=20)
+    return {"media_jobs": [serialize_doc(j) for j in jobs]}
+
+
+@app.post("/api/media/pipeline/run")
+async def trigger_media_pipeline() -> dict[str, Any]:
+    return await run_media_department_cycle()
+
+
+@app.post("/api/media/jobs/{job_id}/advance")
+async def advance_single_media_job(job_id: str) -> dict[str, Any]:
+    updated = await advance_media_job(job_id)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Media job not found")
+    return {"status": "ok", "job": updated}
 
 
 @app.post("/api/opportunities/{opportunity_id}/generate-spec")

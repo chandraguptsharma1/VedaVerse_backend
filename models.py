@@ -150,3 +150,34 @@ class CollaborateRequest(BaseModel):
 class AgentAskRequest(BaseModel):
     message: str
 
+
+class MediaStage(str, Enum):
+    SCOUTED = "scouted"
+    TOPICS_EXTRACTED = "topics_extracted"
+    PLANNED = "planned"
+    PRODUCING = "producing"
+    QA_REVIEW = "qa_review"
+    NEEDS_REVISION = "needs_revision"
+    SCHEDULED = "scheduled"
+
+
+class MediaJob(BaseModel):
+    id: Optional[str] = None
+    title: str
+    release_type: Literal["trailer", "movie_release"] = "trailer"
+    popularity_score: float = Field(ge=0.0, le=10.0, default=8.5)
+    trailer_url: str
+    source: str = "trending_feed"
+    stage: MediaStage = MediaStage.SCOUTED
+    assigned_agent: str = "media_scout"
+    shorts_topics: list[str] = Field(default_factory=list)
+    long_topics: list[str] = Field(default_factory=list)
+    video_plan: dict[str, Any] = Field(default_factory=dict)
+    render_output: dict[str, Any] = Field(default_factory=dict)
+    qa_report: dict[str, Any] = Field(default_factory=dict)
+    thumbnail_prompt: str = ""
+    publish_metadata: dict[str, Any] = Field(default_factory=dict)
+    scheduled_at_ist: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+
+

@@ -23,6 +23,10 @@ class Settings(BaseSettings):
     WHATSAPP_CLOUD_TOKEN: str = ""
     WHATSAPP_PHONE_NUMBER_ID: str = ""
     WHATSAPP_TO_NUMBER: str = ""
+    MOVIE_SOFTWARE_URL: str = ""
+    MOVIE_SOFTWARE_API_KEY: str = ""
+    TMDB_API_KEY: str = ""
+    YOUTUBE_WEBHOOK_URL: str = ""
     FRONTEND_URL: str = "http://localhost:5173"
 
 
