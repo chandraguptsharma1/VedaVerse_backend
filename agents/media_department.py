@@ -61,38 +61,77 @@ def _id_query(job_id: str) -> dict[str, Any]:
 async def _fetch_popular_trailers() -> list[dict[str, Any]]:
     settings = get_settings()
     tmdb_key = (settings.TMDB_API_KEY or "").strip()
+    sw_url = (settings.MOVIE_SOFTWARE_URL or "").strip().rstrip("/")
     items: list[dict[str, Any]] = []
 
-    if tmdb_key:
+    if sw_url:
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=12.0) as client:
                 r = await client.get(
-                    "https://api.themoviedb.org/3/trending/movie/day",
-                    params={"api_key": tmdb_key},
+                    f"{sw_url}/api/suggestions/discover",
+                    params={"sort_by": "popularity.desc", "page": 1},
                 )
                 if r.status_code == 200:
-                    for m in r.json().get("results", [])[:5]:
-                        pop = float(m.get("vote_average", 7.5))
-                        if pop < 6.8:
+                    for m in r.json().get("results", [])[:8]:
+                        pop = float(m.get("vote_average") or 7.5)
+                        if pop < 6.0 and not m.get("overview"):
                             continue
                         items.append(
                             {
-                                "title": m.get("title") or m.get("original_title") or "Trending Movie",
+                                "tmdb_id": m.get("tmdb_id"),
+                                "title": m.get("title") or "Trending Movie",
+                                "year": m.get("year") or "",
+                                "poster_url": m.get("poster_url"),
+                                "backdrop_url": m.get("backdrop_url"),
                                 "release_type": "movie_release",
-                                "popularity_score": min(10.0, round(pop, 1)),
-                                "trailer_url": f"https://www.themoviedb.org/movie/{m.get('id')}",
-                                "source": "tmdb_trending",
+                                "popularity_score": min(10.0, round(pop if pop > 0 else 7.8, 1)),
+                                "trailer_url": f"https://www.themoviedb.org/movie/{m.get('tmdb_id')}" if m.get("tmdb_id") else "",
+                                "source": "movie_suggestion_api",
                                 "overview": m.get("overview", ""),
                             }
                         )
         except Exception as exc:
-            logger.warning("TMDB trending fetch failed: %s", exc)
+            logger.warning("Movie software discover fetch failed: %s", exc)
+
+    if not items and tmdb_key:
+        for base in ("https://api.tmdb.org/3", "https://api.themoviedb.org/3"):
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    r = await client.get(
+                        f"{base}/trending/movie/day",
+                        params={"api_key": tmdb_key},
+                    )
+                    if r.status_code == 200:
+                        for m in r.json().get("results", [])[:8]:
+                            pop = float(m.get("vote_average") or 7.5)
+                            if pop < 6.0:
+                                continue
+                            poster = m.get("poster_path")
+                            backdrop = m.get("backdrop_path")
+                            items.append(
+                                {
+                                    "tmdb_id": m.get("id"),
+                                    "title": m.get("title") or m.get("original_title") or "Trending Movie",
+                                    "year": (m.get("release_date") or "")[:4],
+                                    "poster_url": f"https://image.tmdb.org/t/p/w500{poster}" if poster else None,
+                                    "backdrop_url": f"https://image.tmdb.org/t/p/original{backdrop}" if backdrop else None,
+                                    "release_type": "movie_release",
+                                    "popularity_score": min(10.0, round(pop, 1)),
+                                    "trailer_url": f"https://www.themoviedb.org/movie/{m.get('id')}",
+                                    "source": "tmdb_trending",
+                                    "overview": m.get("overview", ""),
+                                }
+                            )
+                        if items:
+                            break
+            except Exception as exc:
+                logger.warning("TMDB trending fetch failed (%s): %s", base, exc)
 
     if not items:
         items = random.sample(FALLBACK_POPULAR_RELEASES, k=min(2, len(FALLBACK_POPULAR_RELEASES)))
 
-    # Strict popularity filter: ignore low-hype noise
-    return [i for i in items if float(i.get("popularity_score", 0)) >= 7.5][:2]
+    # Keep popular/notable releases first
+    return [i for i in items if float(i.get("popularity_score", 0)) >= 6.0][:2]
 
 
 async def run_media_scout() -> Optional[dict[str, Any]]:
@@ -109,6 +148,14 @@ async def run_media_scout() -> Optional[dict[str, Any]]:
             "popularity_score": float(item["popularity_score"]),
             "trailer_url": item["trailer_url"],
             "source": item["source"],
+            "movie_meta": {
+                "tmdb_id": item.get("tmdb_id"),
+                "year": item.get("year", ""),
+                "overview": item.get("overview", ""),
+                "poster_url": item.get("poster_url"),
+                "backdrop_url": item.get("backdrop_url"),
+                "vote_average": float(item.get("popularity_score", 7.5)),
+            },
             "stage": MediaStage.SCOUTED.value,
             "assigned_agent": "trailer_analyst",
             "shorts_topics": [],
@@ -213,11 +260,19 @@ async def run_software_operator(job: dict[str, Any]) -> dict[str, Any]:
         {"$set": {"stage": MediaStage.PRODUCING.value, "assigned_agent": "software_operator"}},
     )
 
+    meta = job.get("movie_meta") or {}
     render_output: dict[str, Any] = {
         "mode": "queued_dry_run",
         "message": "MOVIE_SOFTWARE_URL not set yet — generated ready-to-render payload for your software.",
         "software_payload": {
             "movie_title": job["title"],
+            "tmdb_id": meta.get("tmdb_id"),
+            "year": meta.get("year"),
+            "overview": meta.get("overview") or (job.get("video_plan") or {}).get("overview", ""),
+            "poster_url": meta.get("poster_url"),
+            "backdrop_url": meta.get("backdrop_url"),
+            "vote_average": job.get("popularity_score"),
+            "trailer_url": job.get("trailer_url"),
             "shorts_topics": job.get("shorts_topics", []),
             "long_topics": job.get("long_topics", []),
             "script_outline": (job.get("video_plan") or {}).get("script_outline", []),
@@ -227,7 +282,7 @@ async def run_software_operator(job: dict[str, Any]) -> dict[str, Any]:
     if sw_url:
         headers = {"Authorization": f"Bearer {sw_key}"} if sw_key else {}
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(timeout=60.0) as client:
                 resp = await client.post(
                     f"{sw_url}/api/render",
                     headers=headers,
@@ -388,3 +443,155 @@ async def run_media_department_cycle() -> dict[str, Any]:
                 progressed.append(f"scouted:{new_job['title'][:30]}")
 
         return {"status": "ok", "progressed": progressed, "active_queue": active_count}
+
+
+async def fetch_latest_movies(
+    sort_by: str = "primary_release_date.desc",
+    query: str = "",
+    year: Optional[int] = None,
+) -> dict[str, Any]:
+    """Fetch latest movies from the connected Movie Suggestion API (with TMDB fallback)."""
+    settings = get_settings()
+    sw_url = (settings.MOVIE_SOFTWARE_URL or "").strip().rstrip("/")
+    tmdb_key = (settings.TMDB_API_KEY or "").strip()
+
+    if sw_url:
+        try:
+            params: dict[str, Any] = {"sort_by": sort_by, "page": 1}
+            if query.strip():
+                params["query"] = query.strip()
+            if year:
+                params["year"] = year
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                r = await client.get(f"{sw_url}/api/suggestions/discover", params=params)
+                if r.status_code == 200:
+                    data = r.json()
+                    return {"source": "movie_suggestion_api", "movie_software_url": sw_url, **data}
+        except Exception as exc:
+            logger.warning("Movie Suggestion discover failed (%s); falling back to direct TMDB.", exc)
+
+    if tmdb_key:
+        for base in ("https://api.tmdb.org/3", "https://api.themoviedb.org/3"):
+            try:
+                endpoint = "search/movie" if query.strip() else "discover/movie"
+                params = {"api_key": tmdb_key, "language": "en-US", "include_adult": False, "page": 1}
+                if query.strip():
+                    params["query"] = query.strip()
+                else:
+                    params["sort_by"] = sort_by
+                if year:
+                    params["primary_release_year"] = year
+                async with httpx.AsyncClient(timeout=12.0) as client:
+                    r = await client.get(f"{base}/{endpoint}", params=params)
+                    if r.status_code == 200:
+                        raw = r.json()
+                        results = []
+                        for m in raw.get("results", []):
+                            if m.get("adult"):
+                                continue
+                            poster = m.get("poster_path")
+                            backdrop = m.get("backdrop_path")
+                            results.append(
+                                {
+                                    "tmdb_id": m.get("id"),
+                                    "title": m.get("title") or m.get("original_title") or "",
+                                    "year": (m.get("release_date") or "")[:4],
+                                    "overview": m.get("overview") or "",
+                                    "poster_url": f"https://image.tmdb.org/t/p/w500{poster}" if poster else None,
+                                    "backdrop_url": f"https://image.tmdb.org/t/p/original{backdrop}" if backdrop else None,
+                                    "vote_average": round(float(m.get("vote_average") or 0.0), 1),
+                                    "media_type": "movie",
+                                }
+                            )
+                        return {"source": "tmdb_direct", "results": results}
+            except Exception as exc:
+                logger.warning("Direct TMDB discover failed (%s): %s", base, exc)
+
+    return {"source": "fallback", "results": []}
+
+
+async def create_topic_and_shorts_from_movie(movie: dict[str, Any]) -> dict[str, Any]:
+    """Create a MediaJob from a movie, generate topics + script, and dispatch Shorts rendering."""
+    assert db_manager.db is not None
+    title = (movie.get("title") or "Untitled Movie").strip()
+    tmdb_id = movie.get("tmdb_id")
+    trailer_url = (
+        movie.get("trailer_url")
+        or (f"https://www.themoviedb.org/movie/{tmdb_id}" if tmdb_id else f"movie://{title.lower().replace(' ', '-')}")
+    )
+    pop_score = min(10.0, round(float(movie.get("vote_average") or 7.8) or 7.8, 1))
+    overview = (movie.get("overview") or f"Latest movie release: {title}").strip()
+
+    doc = {
+        "title": title,
+        "release_type": "movie_release",
+        "popularity_score": pop_score,
+        "trailer_url": trailer_url,
+        "source": movie.get("source") or "movie_suggestion_api",
+        "movie_meta": {
+            "tmdb_id": tmdb_id,
+            "year": movie.get("year") or "",
+            "overview": overview,
+            "poster_url": movie.get("poster_url"),
+            "backdrop_url": movie.get("backdrop_url"),
+            "vote_average": pop_score,
+        },
+        "stage": MediaStage.SCOUTED.value,
+        "assigned_agent": "trailer_analyst",
+        "shorts_topics": [],
+        "long_topics": [],
+        "video_plan": {"overview": overview},
+        "render_output": {},
+        "qa_report": {},
+        "thumbnail_prompt": "",
+        "publish_metadata": {},
+        "scheduled_at_ist": "",
+        "created_at": datetime.now(timezone.utc),
+    }
+
+    # Reuse existing job if same trailer_url exists, or insert fresh
+    existing = await db_manager.db.media_jobs.find_one({"trailer_url": trailer_url})
+    if existing:
+        job = serialize_doc(existing)
+    else:
+        res = await db_manager.db.media_jobs.insert_one(doc)
+        doc["_id"] = res.inserted_id
+        job = serialize_doc(doc)
+        assert job is not None
+        await ws_manager.broadcast("media_job_created", job)
+
+    assert job is not None
+    if job.get("stage") == MediaStage.SCOUTED.value:
+        job = await run_trailer_analyst(job)
+    if job.get("stage") == MediaStage.TOPICS_EXTRACTED.value:
+        job = await run_video_planner(job)
+    if job.get("stage") == MediaStage.PLANNED.value:
+        job = await run_software_operator(job)
+    if job.get("stage") in {MediaStage.PRODUCING.value, MediaStage.QA_REVIEW.value}:
+        job = await run_video_qa_and_scheduler(job)
+    return job
+
+
+async def fetch_movie_studio_projects(limit: int = 10) -> dict[str, Any]:
+    """Fetch recent projects and queue status from the connected Movie Suggestion Software."""
+    settings = get_settings()
+    sw_url = (settings.MOVIE_SOFTWARE_URL or "").strip().rstrip("/")
+    if not sw_url:
+        return {"connected": False, "projects": [], "queue": []}
+
+    projects: list[dict[str, Any]] = []
+    queue: list[dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            p_resp, q_resp = await asyncio.gather(
+                client.get(f"{sw_url}/api/projects", params={"limit": limit}),
+                client.get(f"{sw_url}/api/processing-queue"),
+                return_exceptions=True,
+            )
+            if not isinstance(p_resp, Exception) and p_resp.status_code == 200:
+                projects = p_resp.json()
+            if not isinstance(q_resp, Exception) and q_resp.status_code == 200:
+                queue = q_resp.json()
+        return {"connected": True, "movie_software_url": sw_url, "projects": projects, "queue": queue}
+    except Exception as exc:
+        return {"connected": False, "error": str(exc), "projects": [], "queue": []}

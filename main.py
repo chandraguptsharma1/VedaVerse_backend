@@ -15,7 +15,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from agents.gig_market_radar import run_gig_market_radar
 from agents.manager_agent import run_manager_agent, run_team_meeting_sync
 from agents.marketplace_map import run_marketplace_map
-from agents.media_department import advance_media_job, run_media_department_cycle
+from agents.media_department import (
+    advance_media_job,
+    create_topic_and_shorts_from_movie,
+    fetch_latest_movies,
+    fetch_movie_studio_projects,
+    run_media_department_cycle,
+)
 from agents.pain_point_hunter import run_pain_point_hunter
 from agents.product_spec_agent import generate_spec_for_opportunity, run_product_spec_agent
 from agents.revenue_monitor import check_all_live_products, compute_revenue_stats, record_revenue_event
@@ -279,6 +285,28 @@ async def advance_single_media_job(job_id: str) -> dict[str, Any]:
     if not updated:
         raise HTTPException(status_code=404, detail="Media job not found")
     return {"status": "ok", "job": updated}
+
+
+@app.get("/api/media/movies/latest")
+async def get_latest_movies(
+    sort_by: str = "primary_release_date.desc",
+    query: str = "",
+    year: Optional[int] = None,
+) -> dict[str, Any]:
+    return await fetch_latest_movies(sort_by=sort_by, query=query, year=year)
+
+
+@app.post("/api/media/movies/create-shorts")
+async def create_shorts_from_movie(payload: dict[str, Any]) -> dict[str, Any]:
+    if not (payload.get("title") or "").strip():
+        raise HTTPException(status_code=400, detail="Movie title is required")
+    job = await create_topic_and_shorts_from_movie(payload)
+    return {"status": "ok", "job": job}
+
+
+@app.get("/api/media/movies/projects")
+async def get_movie_studio_projects(limit: int = 10) -> dict[str, Any]:
+    return await fetch_movie_studio_projects(limit=limit)
 
 
 @app.post("/api/opportunities/{opportunity_id}/generate-spec")
