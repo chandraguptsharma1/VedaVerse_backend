@@ -55,6 +55,7 @@ async def generate_spec_for_opportunity(opportunity_id: str) -> Optional[dict[st
         "weekend_build_plan": spec_data.get("weekend_build_plan", []),
         "seo_listing_title": spec_data.get("seo_listing_title", ""),
         "seo_listing_description": spec_data.get("seo_listing_description", ""),
+        "generated_by": spec_data.get("generated_by", "template"),
         "created_at": datetime.now(timezone.utc),
     }
 

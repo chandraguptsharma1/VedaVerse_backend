@@ -1,10 +1,21 @@
-"""Pain-Point Hunter Agent: Scrapes Reddit JSON feeds for high-intent user complaints."""
+"""Pain-Point Hunter Agent (Aria): collects REAL "I need a tool for X" demand signals.
+
+Sources (all work from datacenter IPs like Render, no API key needed):
+  - Stack Exchange softwarerecs: every question is literally a software request
+  - Stack Exchange webapps: automation / web-app workflow problems
+  - HN "Ask HN" posts with real engagement
+
+Reddit was dropped: it returns 403 for unauthenticated requests from server IPs.
+No fake/demo fallback: if every source fails, nothing is saved.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
-import random
+import re
+import time
 from typing import Any
 
 import httpx
@@ -14,88 +25,104 @@ from models import AgentStatus
 
 logger = logging.getLogger("virtual_ai_office.agents.pain_point_hunter")
 
-SUBREDDITS = ["SaaS", "Entrepreneur", "smallbusiness"]
-INTENT_KEYWORDS = [
-    "wish there was",
-    "anyone know a tool",
-    "manual",
-    "automate",
-    "annoying",
-    "waste hours",
-    "looking for",
-    "chrome extension",
-    "shopify",
-    "invoice",
-    "spreadsheet",
-    "api",
-    "alternative to",
+USER_AGENT = "VedaVerseResearch/1.0"
+LOOKBACK_DAYS = 30
+MAX_ITEMS = 8  # each item costs one Gemini call in Atlas — keep it small
+
+# (site, how many, title filter or None) — Stack Exchange allows 300 requests/day per IP without a key
+SE_SITES: list[tuple[str, int, re.Pattern[str] | None]] = [
+    ("softwarerecs", 6, None),  # every question is a software request
+    ("webapps", 3, re.compile(r"automat|bulk|export|import|sync|script|integrat|batch|schedule", re.I)),
 ]
-
-FALLBACK_COMPLAINTS: list[dict[str, str]] = [
-    {
-        "title": "Is there a lightweight Chrome extension to export LinkedIn saved posts to Notion/CSV without $49/mo CRM bloat?",
-        "body": "I save 30+ posts a week for content ideas and manually copy-pasting them into Notion wastes hours every Sunday.",
-        "source": "reddit:r/SaaS",
-        "source_url": "https://www.reddit.com/r/SaaS/comments/demo_linkedin_export_1",
-    },
-    {
-        "title": "Need a simple API to extract structured GST/VAT line items from messy PDF vendor invoices",
-        "body": "Existing OCR APIs charge huge enterprise minimums. I just want a pay-per-call RapidAPI endpoint returning clean JSON.",
-        "source": "reddit:r/Entrepreneur",
-        "source_url": "https://www.reddit.com/r/Entrepreneur/comments/demo_invoice_ocr_2",
-    },
-    {
-        "title": "Shopify stores: how do you auto-generate WhatsApp & Instagram-ready product spec cards without hiring a designer?",
-        "body": "Every time we add 20 SKUs, formatting comparison cards manually takes all afternoon. Wish there was a 1-click Shopify app.",
-        "source": "reddit:r/smallbusiness",
-        "source_url": "https://www.reddit.com/r/smallbusiness/comments/demo_shopify_cards_3",
-    },
-    {
-        "title": "Looking for a dead-simple Chrome tool that flags hidden recurring SaaS renewals in Gmail receipts",
-        "body": "Missed two annual renewals last quarter totaling $240. Just need a local browser helper that scans receipt subjects.",
-        "source": "reddit:r/SaaS",
-        "source_url": "https://www.reddit.com/r/SaaS/comments/demo_renewal_radar_4",
-    },
-]
+# Only Ask HN posts that are actually asking for / about a product
+HN_NEED_RE = re.compile(r"\b(tool|tools|app|software|service|alternative|automate|extension|saas|is there)\b", re.I)
+HN_MIN_COMMENTS = 5
+HN_QUERIES = ["tool", "automate", "app for", "alternative"]
 
 
-async def fetch_reddit_complaints(limit_per_sub: int = 8) -> list[dict[str, str]]:
+def _strip_html(text: str) -> str:
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", text or ""))).strip()
+
+
+async def _fetch_stackexchange(client: httpx.AsyncClient) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    since = int(time.time()) - LOOKBACK_DAYS * 86400
+    for site, limit, title_re in SE_SITES:
+        resp = await client.get(
+            "https://api.stackexchange.com/2.3/questions",
+            params={
+                "order": "desc",
+                "sort": "creation",
+                "site": site,
+                "fromdate": since,
+                "pagesize": 30,
+                "filter": "withbody",
+            },
+        )
+        if resp.status_code != 200:
+            logger.info("StackExchange %s returned %s", site, resp.status_code)
+            continue
+        kept = 0
+        for q in resp.json().get("items", []):
+            if q.get("score", 0) < 0 or q.get("closed_date"):
+                continue  # downvoted or closed = low quality
+            if title_re and not title_re.search(q.get("title", "")):
+                continue
+            items.append(
+                {
+                    "title": html.unescape(q.get("title", "")),
+                    "body": _strip_html(q.get("body", ""))[:800],
+                    "source": f"stackexchange:{site}",
+                    "source_url": q.get("link", ""),
+                }
+            )
+            kept += 1
+            if kept >= limit:
+                break
+    return items
+
+
+async def _fetch_hn_ask(client: httpx.AsyncClient) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    since = int(time.time()) - LOOKBACK_DAYS * 86400
+    for query in HN_QUERIES:
+        resp = await client.get(
+            "https://hn.algolia.com/api/v1/search",
+            params={
+                "query": query,
+                "tags": "ask_hn",
+                "numericFilters": f"created_at_i>{since},num_comments>={HN_MIN_COMMENTS}",
+                "hitsPerPage": 10,
+            },
+        )
+        if resp.status_code != 200:
+            continue
+        for hit in resp.json().get("hits", []):
+            oid = hit.get("objectID")
+            if not oid or oid in seen or not HN_NEED_RE.search(hit.get("title", "")):
+                continue
+            seen.add(oid)
+            items.append(
+                {
+                    "title": hit.get("title", ""),
+                    "body": _strip_html(hit.get("story_text") or "")[:800] or hit.get("title", ""),
+                    "source": "hn:ask",
+                    "source_url": f"https://news.ycombinator.com/item?id={oid}",
+                }
+            )
+    return items[:3]
+
+
+async def fetch_real_complaints() -> list[dict[str, str]]:
     results: list[dict[str, str]] = []
-    headers = {"User-Agent": "VirtualAIOffice/1.0 (autonomous-product-research)"}
-
-    async with httpx.AsyncClient(timeout=8.0, headers=headers, follow_redirects=True) as client:
-        for sub in SUBREDDITS:
-            url = f"https://www.reddit.com/r/{sub}/new.json?limit={limit_per_sub}"
+    async with httpx.AsyncClient(timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
+        for name, fetcher in (("StackExchange", _fetch_stackexchange), ("HN", _fetch_hn_ask)):
             try:
-                resp = await client.get(url)
-                if resp.status_code != 200:
-                    continue
-                children = resp.json().get("data", {}).get("children", [])
-                for item in children:
-                    post = item.get("data", {})
-                    title = (post.get("title") or "").strip()
-                    selftext = (post.get("selftext") or "").strip()
-                    permalink = post.get("permalink") or ""
-                    if not title or not permalink:
-                        continue
-                    combined = f"{title} {selftext}".lower()
-                    if any(kw in combined for kw in INTENT_KEYWORDS) or len(selftext) > 80:
-                        results.append(
-                            {
-                                "title": title,
-                                "body": selftext[:800] or title,
-                                "source": f"reddit:r/{sub}",
-                                "source_url": f"https://www.reddit.com{permalink}",
-                            }
-                        )
+                results.extend(await fetcher(client))
             except Exception as exc:
-                logger.debug("Reddit fetch skipped for r/%s: %s", sub, exc)
-
-    if not results:
-        sample = random.sample(FALLBACK_COMPLAINTS, k=min(2, len(FALLBACK_COMPLAINTS)))
-        results.extend(sample)
-
-    return results[:6]
+                logger.warning("%s fetch failed: %s", name, exc)
+    return [r for r in results if r["title"] and r["source_url"]][:MAX_ITEMS]
 
 
 async def run_pain_point_hunter() -> dict[str, Any]:
@@ -104,24 +131,25 @@ async def run_pain_point_hunter() -> dict[str, Any]:
         await set_agent_state(agent_id, AgentStatus.LOUNGE, "Paused in Coffee Lounge")
         return {"status": "paused", "items_found": 0}
 
-    await set_agent_state(agent_id, AgentStatus.SCANNING, "Scraping Reddit feeds for high-intent complaints...")
-    await log_agent_event(agent_id, "Scanning r/SaaS, r/Entrepreneur, and r/smallbusiness JSON feeds...")
+    await set_agent_state(agent_id, AgentStatus.SCANNING, "Reading software requests on StackExchange & Ask HN...")
+    await log_agent_event(agent_id, "Scanning StackExchange (softwarerecs, webapps) + Ask HN for real tool requests...")
 
-    complaints = await fetch_reddit_complaints()
+    complaints = await fetch_real_complaints()
     await asyncio.sleep(0.8)
 
     if not complaints:
-        await set_agent_state(agent_id, AgentStatus.IDLE, "No new complaints found this cycle")
+        await log_agent_event(agent_id, "Sources unreachable this cycle — nothing saved (no fake data).", level="warning")
+        await set_agent_state(agent_id, AgentStatus.IDLE, "No new requests found this cycle")
         return {"status": "ok", "items_found": 0}
 
     await set_agent_state(
         agent_id,
         AgentStatus.DELIVERING_REPORT,
-        f"Handing {len(complaints)} raw pain points to Marketplace Mapper & Atlas",
+        f"Handing {len(complaints)} real requests to Marketplace Mapper & Atlas",
     )
     await log_agent_event(
         agent_id,
-        f"Captured {len(complaints)} high-intent user complaints; forwarding to Strategy Desk.",
+        f"Captured {len(complaints)} real software requests; forwarding to Strategy Desk.",
         level="success",
     )
 

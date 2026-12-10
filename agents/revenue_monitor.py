@@ -69,6 +69,8 @@ async def record_revenue_event(
     event_type: str = "subscription",
     customer_hint: str = "anonymous",
 ) -> dict[str, Any]:
+    if provider != "simulation":
+        raise ValueError("Real revenue must come from the verified commerce ledger")
     agent_id = "revenue_monitor"
     assert db_manager.db is not None
 
@@ -93,15 +95,10 @@ async def record_revenue_event(
     )
     await log_agent_event(
         agent_id,
-        f"New {event_type}: +₹{amount_inr:.0f} from {product_name} ({provider})!",
+        f"DEMO ONLY: simulated ₹{amount_inr:.0f} for {product_name}",
         level="success",
     )
-    await send_telegram_alert(
-        f"<b>New Sale! +₹{amount_inr:.0f}</b>\nProduct: {product_name}\nProvider: {provider}\nLive MRR: ₹{stats['mrr_inr']:.0f}"
-    )
 
-    await set_agent_state(agent_id, AgentStatus.CELEBRATING_SALE, f"+₹{amount_inr:.0f} {product_name}!")
-    asyncio.create_task(_reset_celebration_after_delay(agent_id))
     return {"event": serialized, "stats": stats}
 
 
@@ -113,15 +110,15 @@ async def _reset_celebration_after_delay(agent_id: str) -> None:
 
 async def compute_revenue_stats() -> dict[str, Any]:
     assert db_manager.db is not None
-    events = await db_manager.db.revenue_events.find().to_list(length=500)
-    total_inr = sum(float(e.get("amount_inr", 0.0)) for e in events)
-    mrr_inr = sum(
-        float(e.get("amount_inr", 0.0))
-        for e in events
-        if e.get("event_type", "subscription") == "subscription"
-    )
+    from commerce import office_state
+    state = await office_state()
+    stats = state["stats"]
+    demo_events = await db_manager.db.revenue_events.find({"provider": "simulation"}).to_list(length=500)
     return {
-        "mrr_inr": round(mrr_inr, 2),
-        "total_revenue_inr": round(total_inr, 2),
-        "sales_count": len(events),
+        "mrr_inr": 0.0,  # This office sells one-time service orders, not subscriptions.
+        "total_revenue_inr": stats["net_collections_paise"] / 100,
+        "sales_count": sum(1 for o in state["orders"] if o["payment_mode"] == "live" and o["paid_paise"] > 0),
+        "demo_revenue_inr": sum(float(e.get("amount_inr", 0)) for e in demo_events),
+        "demo_sales_count": len(demo_events),
+        "revenue_source": "verified_order_ledger",
     }

@@ -172,6 +172,9 @@ class _PostgresDatabase:
         self.team_messages = _PostgresCollection(pool, "team_messages")
         self.missions = _PostgresCollection(pool, "missions")
         self.media_jobs = _PostgresCollection(pool, "media_jobs")
+        self.rellybee_projects = _PostgresCollection(pool, "rellybee_projects")
+        self.rellybee_agents = _PostgresCollection(pool, "rellybee_agents")
+        self.coding_builds = _PostgresCollection(pool, "coding_builds")
 
     async def init_schema(self) -> None:
         tables = [
@@ -185,6 +188,9 @@ class _PostgresDatabase:
             "team_messages",
             "missions",
             "media_jobs",
+            "rellybee_projects",
+            "rellybee_agents",
+            "coding_builds",
         ]
         async with self.pool.acquire() as conn:
             for tbl in tables:
@@ -301,6 +307,9 @@ class _InMemoryDatabase:
         self.team_messages = _InMemoryCollection("team_messages")
         self.missions = _InMemoryCollection("missions")
         self.media_jobs = _InMemoryCollection("media_jobs", ["trailer_url"])
+        self.rellybee_projects = _InMemoryCollection("rellybee_projects")
+        self.rellybee_agents = _InMemoryCollection("rellybee_agents", ["agent_id"])
+        self.coding_builds = _InMemoryCollection("coding_builds", ["spec_id"])
 
 
 class DatabaseManager:
@@ -374,6 +383,9 @@ class DatabaseManager:
         await self.db.missions.create_index([("created_at", DESCENDING)])
         await self.db.media_jobs.create_index("trailer_url", unique=True)
         await self.db.media_jobs.create_index([("created_at", DESCENDING)])
+        await self.db.rellybee_projects.create_index([("created_at", DESCENDING)])
+        await self.db.rellybee_agents.create_index("agent_id", unique=True)
+        await self.db.coding_builds.create_index("spec_id", unique=True)
 
     async def close(self) -> None:
         if self.pg_pool is not None:

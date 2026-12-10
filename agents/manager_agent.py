@@ -77,6 +77,7 @@ async def evaluate_and_save_opportunities(items: list[dict[str, Any]]) -> int:
             "roi_score": float(eval_result.get("roi_score", 7.5)),
             "support_risk": eval_result.get("support_risk", "low"),
             "zero_dependency_reason": eval_result.get("zero_dependency_reason", ""),
+            "market_research": item.get("market_research"),
             "status": "new",
             "created_at": datetime.now(timezone.utc),
         }
@@ -93,7 +94,8 @@ async def evaluate_and_save_opportunities(items: list[dict[str, Any]]) -> int:
                 f"Approved ROI {doc['roi_score']:.1f}/10 [{doc['marketplace']}]: {doc['title'][:55]}",
                 level="success",
             )
-            if doc["roi_score"] >= 8.5 and doc["roi_score"] > top_for_spec_score:
+            leo_verdict = (doc.get("market_research") or {}).get("verdict")
+            if doc["roi_score"] >= 8.5 and leo_verdict != "weak" and doc["roi_score"] > top_for_spec_score:
                 top_for_spec_score = doc["roi_score"]
                 top_for_spec_id = serialized["id"]
 
@@ -257,3 +259,74 @@ async def run_manager_agent() -> dict[str, Any]:
         return {"status": "paused"}
 
     return await run_team_meeting_sync()
+
+
+async def run_master_manager_cycle() -> dict[str, Any]:
+    """Master Manager (Atlas) Autopilot: coordinates Discovery -> Spec -> Coding Lab .zip -> Telegram Action Brief."""
+    assert db_manager.db is not None
+    await set_agent_state("manager_agent", AgentStatus.SCANNING, "Atlas Autopilot: coordinating all departments...")
+    actions_for_founder: list[str] = []
+
+    # 1. Ensure top high-ROI opportunity has a Spec AND a built .zip package
+    opps = await db_manager.db.opportunities.find().sort("roi_score", -1).limit(5).to_list(length=5)
+    for opp_raw in opps:
+        opp = serialize_doc(opp_raw)
+        if not opp or opp.get("status") == "dismissed":
+            continue
+        spec = serialize_doc(await db_manager.db.product_specs.find_one({"opportunity_id": opp["id"]}))
+        if not spec and opp.get("roi_score", 0) >= 8.0:
+            from agents.product_spec_agent import generate_spec_for_opportunity
+
+            spec = await generate_spec_for_opportunity(opp["id"])
+        if spec:
+            build = serialize_doc(await db_manager.db.coding_builds.find_one({"spec_id": spec["id"]}))
+            if not build:
+                from agents.coding_department import build_product_from_spec
+
+                build = await build_product_from_spec(spec["id"])
+            if build and build.get("sellable"):
+                actions_for_founder.append(
+                    f"1) Product passed checks (.zip): {build['product_name']} ({opp.get('marketplace')}, {opp.get('pricing_tier')})\n"
+                    f"   Download /api/coding/download/{spec['id']} -> test it yourself, then list it."
+                )
+            elif build:
+                errs = "; ".join((build.get("validation") or {}).get("errors", [])[:2]) or "generic template"
+                actions_for_founder.append(
+                    f"1) Build NOT sellable yet: {build['product_name']} ({build.get('generated_by', 'template')}; {errs})"
+                )
+            break
+
+    # 2. Advance 1 RellyBee / Media item if waiting
+    media_jobs = await db_manager.db.media_jobs.find().sort("created_at", -1).limit(5).to_list(length=5)
+    pending_media = [serialize_doc(j) for j in media_jobs if j and j.get("stage") != "scheduled"]
+    if pending_media:
+        from agents.media_department import advance_media_job
+
+        adv = await advance_media_job(pending_media[0]["id"])
+        if adv:
+            actions_for_founder.append(
+                f"2) Media Dept: '{adv['title'][:45]}' -> stage: {adv['stage']}"
+            )
+
+    # 3. Check RellyBee human approvals
+    rb_projs = await db_manager.db.rellybee_projects.find({"stage": "human_approval"}).limit(3).to_list(length=3)
+    if rb_projs:
+        actions_for_founder.append(
+            f"3) RellyBee Approval Needed: {len(rb_projs)} video(s) waiting for your publish approval."
+        )
+
+    from agents.revenue_monitor import compute_revenue_stats
+
+    stats = await compute_revenue_stats()
+    summary_lines = "\n".join(actions_for_founder) if actions_for_founder else "All departments idle — no pending founder action right now."
+    brief = (
+        f"<b>Atlas (Manager) — Your Action Brief</b>\n"
+        f"Live MRR: ₹{stats.get('mrr_inr', 0):.0f} ({stats.get('sales_count', 0)} sales)\n\n"
+        f"{summary_lines}"
+    )
+
+    sent = await send_telegram_alert(brief)
+    await send_team_message("manager_agent", "founder", "autopilot_brief", summary_lines)
+    await log_agent_event("manager_agent", f"[Autopilot] Founder Action Brief ready (Telegram sent={sent})", level="success")
+    await set_agent_state("manager_agent", AgentStatus.IDLE, "Autopilot complete — monitoring departments")
+    return {"status": "ok", "telegram_sent": sent, "actions": actions_for_founder, "stats": stats}

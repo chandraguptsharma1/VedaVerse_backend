@@ -25,7 +25,7 @@ AGENT_PERSONAS: dict[str, dict[str, str]] = {
     "pain_point_hunter": {
         "name": "Aria",
         "role": "Pain-Point Hunter",
-        "focus": "Finding recurring user complaints, workflow bottlenecks, and high-intent software needs on Reddit/forums.",
+        "focus": "Finding recurring user complaints, workflow bottlenecks, and high-intent software needs on StackExchange softwarerecs/webapps and Ask HN.",
     },
     "marketplace_map": {
         "name": "Leo",
@@ -207,7 +207,9 @@ Requirements:
                     temperature=0.4,
                 ),
             )
-            return json.loads(response.text)
+            data = json.loads(response.text)
+            data["generated_by"] = "gemini"
+            return data
         except Exception as exc:
             logger.warning("Gemini generate_mvp_spec failed (%s); using mock fallback.", exc)
             return self._mock_spec(opportunity)
@@ -521,6 +523,7 @@ Verify quality (passed=true if coherent, copyright-safe fair-use length, strong 
             arch = "100% client-side Manifest V3 Chrome extension using chrome.storage.local and Lemon Squeezy license activation. Zero backend server cost."
 
         return {
+            "generated_by": "template",
             "product_name": f"{short_name} Pro",
             "tagline": f"Automate '{short_name}' in one click — zero setup, built for {marketplace}.",
             "marketplace": marketplace,

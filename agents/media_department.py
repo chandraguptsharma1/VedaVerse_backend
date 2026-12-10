@@ -320,12 +320,19 @@ async def run_software_operator(job: dict[str, Any]) -> dict[str, Any]:
 async def run_video_qa_and_scheduler(job: dict[str, Any]) -> dict[str, Any]:
     """Agents 5 & 6: QA reviews the video; if passed, Thumbnail & Scheduler packages and schedules it."""
     assert db_manager.db is not None
+    rendered = job.get("render_output", {})
+    if rendered.get("mode") != "live_software" or not (rendered.get("response") or {}).get("video_url"):
+        await db_manager.db.media_jobs.update_one(_id_query(job["id"]), {"$set": {
+            "stage": MediaStage.NEEDS_REVISION.value,
+            "qa_report": {"passed": False, "notes": "No confirmed rendered video_url. Dry runs and render errors cannot pass QA."},
+        }})
+        return serialize_doc(await db_manager.db.media_jobs.find_one(_id_query(job["id"])))
     pkg = await llm_brain.qa_and_package_video(
         job["title"],
         job.get("video_plan", {}),
         job.get("render_output", {}),
     )
-    passed = bool(pkg.get("passed", True))
+    passed = bool(pkg.get("passed", False))
 
     if not passed:
         await db_manager.db.media_jobs.update_one(
@@ -350,43 +357,12 @@ async def run_video_qa_and_scheduler(job: dict[str, Any]) -> dict[str, Any]:
         "tags": pkg.get("tags", []),
         "thumbnail_text_overlay": pkg.get("thumbnail_text_overlay", "MUST WATCH"),
     }
-    yt_webhook = (get_settings().YOUTUBE_WEBHOOK_URL or "").strip()
-    if yt_webhook:
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                await client.post(yt_webhook, json={"job_id": job["id"], **publish_meta})
-        except Exception as exc:
-            logger.warning("YouTube scheduler webhook skipped: %s", exc)
-
-    await db_manager.db.media_jobs.update_one(
-        _id_query(job["id"]),
-        {
-            "$set": {
-                "qa_report": {"passed": True, "score": pkg.get("quality_score", 8.8), "notes": pkg.get("qa_notes", "")},
-                "thumbnail_prompt": pkg.get("thumbnail_prompt", ""),
-                "publish_metadata": publish_meta,
-                "scheduled_at_ist": pkg.get("recommended_ist_slot", "7:30 PM IST"),
-                "stage": MediaStage.SCHEDULED.value,
-                "assigned_agent": "publish_scheduler",
-            }
-        },
-    )
-    updated = serialize_doc(await db_manager.db.media_jobs.find_one(_id_query(job["id"])))
-    assert updated is not None
-    await ws_manager.broadcast("media_job_updated", updated)
-    await send_team_message(
-        "publish_scheduler",
-        "all",
-        "video_scheduled",
-        f"QA Passed ({pkg.get('quality_score', 8.8)}/10)! Scheduled '{publish_meta['youtube_title']}' for {updated['scheduled_at_ist']}.",
-    )
-    await send_telegram_alert(
-        f"<b>Media Studio: Video Scheduled</b>\n"
-        f"Title: {publish_meta['youtube_title']}\n"
-        f"QA Score: {pkg.get('quality_score', 8.8)}/10\n"
-        f"Slot: {updated['scheduled_at_ist']}"
-    )
-    return updated
+    # Packaging never implies publishing. Owner must publish and record the result.
+    await db_manager.db.media_jobs.update_one(_id_query(job["id"]), {"$set": {
+        "stage": "human_approval", "qa_report": {"passed": True, "notes": "Render available; human approval and actual publisher confirmation required."},
+        "publish_metadata": publish_meta,
+    }})
+    return serialize_doc(await db_manager.db.media_jobs.find_one(_id_query(job["id"])))
 
 
 async def advance_media_job(job_id: str) -> Optional[dict[str, Any]]:

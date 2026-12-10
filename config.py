@@ -27,7 +27,18 @@ class Settings(BaseSettings):
     MOVIE_SOFTWARE_API_KEY: str = ""
     TMDB_API_KEY: str = ""
     YOUTUBE_WEBHOOK_URL: str = ""
+    TWELVELABS_API_KEY: str = ""
+    TWELVELABS_INDEX_ID: str = ""
     FRONTEND_URL: str = "http://localhost:5173"
+    OFFICE_ADMIN_TOKEN: str = ""
+    COMMERCE_DB_PATH: str = "./data/office-commerce.sqlite3"
+    COMMERCE_PERSISTENT_DISK: bool = False
+    PAYMENT_MODE: str = "test"
+    RAZORPAY_KEY_ID: str = ""
+    RAZORPAY_KEY_SECRET: str = ""
+    RAZORPAY_WEBHOOK_SECRET: str = ""
+    ENABLE_BACKGROUND_AGENTS: bool = False
+    ENABLE_ORDER_WORKERS: bool = True
 
 
 @lru_cache

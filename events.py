@@ -21,7 +21,7 @@ DEFAULT_AGENTS: list[dict[str, Any]] = [
         "zone": "Research Desk",
         "status": AgentStatus.IDLE.value,
         "paused": False,
-        "current_task": "Monitoring r/SaaS, r/Entrepreneur & r/smallbusiness",
+        "current_task": "Reading software requests on StackExchange & Ask HN",
     },
     {
         "agent_id": "marketplace_map",
@@ -30,7 +30,7 @@ DEFAULT_AGENTS: list[dict[str, Any]] = [
         "zone": "Strategy Desk",
         "status": AgentStatus.IDLE.value,
         "paused": False,
-        "current_task": "Ready to map complaints to RapidAPI / Chrome / Shopify",
+        "current_task": "Ready to research demand & competition (HN + GitHub)",
     },
     {
         "agent_id": "product_spec_agent",

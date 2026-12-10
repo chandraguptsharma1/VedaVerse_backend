@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import hmac
+import base64
+from contextlib import suppress
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 from bson import ObjectId
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import Response
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
+from agents.coding_department import build_product_from_spec, create_zip_bytes, run_requirement_to_code_pipeline
 from agents.gig_market_radar import run_gig_market_radar
-from agents.manager_agent import run_manager_agent, run_team_meeting_sync
+from agents.manager_agent import run_manager_agent, run_master_manager_cycle, run_team_meeting_sync
 from agents.marketplace_map import run_marketplace_map
 from agents.media_department import (
     advance_media_job,
@@ -23,6 +29,14 @@ from agents.media_department import (
     run_media_department_cycle,
 )
 from agents.pain_point_hunter import run_pain_point_hunter
+from agents.rellybee_studio import (
+    advance_rellybee_project,
+    approve_rellybee_project,
+    create_rellybee_project,
+    get_rellybee_state,
+    seed_rellybee_agents,
+    toggle_rellybee_agent,
+)
 from agents.product_spec_agent import generate_spec_for_opportunity, run_product_spec_agent
 from agents.revenue_monitor import check_all_live_products, compute_revenue_stats, record_revenue_event
 from config import get_settings
@@ -30,6 +44,7 @@ from database import db_manager, serialize_doc
 from events import get_active_mission, log_agent_event, seed_default_agents, send_team_message, set_agent_state, ws_manager
 from llm_brain import llm_brain
 from notifier import send_telegram_alert
+from twelvelabs_client import twelvelabs_client
 from models import (
     AgentAskRequest,
     AgentStatus,
@@ -39,6 +54,8 @@ from models import (
     OpportunityPatch,
 )
 from scheduler import start_scheduler, stop_scheduler
+from commerce import router as commerce_router
+from commerce import order_worker
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("virtual_ai_office.main")
@@ -63,9 +80,16 @@ async def _bootstrap_initial_data() -> None:
 async def lifespan(app: FastAPI):
     await db_manager.connect()
     await seed_default_agents()
-    start_scheduler()
-    await _bootstrap_initial_data()
+    await seed_rellybee_agents()
+    if get_settings().ENABLE_BACKGROUND_AGENTS:
+        start_scheduler()
+        await _bootstrap_initial_data()
+    worker = asyncio.create_task(order_worker()) if get_settings().ENABLE_ORDER_WORKERS else None
     yield
+    if worker:
+        worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker
     stop_scheduler()
     await db_manager.close()
 
@@ -77,6 +101,27 @@ app = FastAPI(
 )
 
 settings = get_settings()
+app.include_router(commerce_router)
+
+
+def authorized(value: str) -> bool:
+    secret = get_settings().OFFICE_ADMIN_TOKEN
+    return bool(len(secret) >= 24 and hmac.compare_digest(value, secret))
+
+
+@app.middleware("http")
+async def protect_office(request: Request, call_next):
+    path = request.url.path
+    public = path.startswith("/api/public/") or path == "/api/webhooks/razorpay"
+    if path.startswith("/api/") and not public and request.method != "OPTIONS":
+        value = request.headers.get("authorization", "").removeprefix("Bearer ")
+        if not authorized(value):
+            return JSONResponse({"detail": "Office locked. Set OFFICE_ADMIN_TOKEN (at least 24 characters) and sign in."}, status_code=401)
+    response = await call_next(request)
+    if path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 allowed_origins = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
@@ -87,7 +132,6 @@ if settings.FRONTEND_URL and settings.FRONTEND_URL not in allowed_origins:
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
-    allow_origin_regex=r"https://.*\.netlify\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -117,6 +161,7 @@ async def get_office_state() -> dict[str, Any]:
     team_messages = await db_manager.db.team_messages.find().sort("created_at", -1).limit(30).to_list(length=30)
     missions = await db_manager.db.missions.find().sort("created_at", -1).limit(10).to_list(length=10)
     media_jobs = await db_manager.db.media_jobs.find().sort("created_at", -1).limit(15).to_list(length=15)
+    coding_builds = await db_manager.db.coding_builds.find().sort("created_at", -1).limit(15).to_list(length=15)
     stats = await compute_revenue_stats()
 
     return {
@@ -130,6 +175,7 @@ async def get_office_state() -> dict[str, Any]:
         "team_messages": [serialize_doc(m) for m in team_messages],
         "missions": [serialize_doc(m) for m in missions],
         "media_jobs": [serialize_doc(j) for j in media_jobs],
+        "coding_builds": [serialize_doc(b) for b in coding_builds],
         "stats": stats,
     }
 
@@ -287,6 +333,49 @@ async def advance_single_media_job(job_id: str) -> dict[str, Any]:
     return {"status": "ok", "job": updated}
 
 
+@app.get("/api/rellybee/state")
+async def rellybee_state() -> dict[str, Any]:
+    return await get_rellybee_state()
+
+
+@app.post("/api/rellybee/projects")
+async def rellybee_create_project(request: Request) -> dict[str, Any]:
+    body = await request.json()
+    title = (body.get("title") or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Project title is required")
+    proj = await create_rellybee_project(
+        title=title,
+        format_type=body.get("format_type", "Shorts + Long"),
+        notes=body.get("notes", ""),
+    )
+    return {"status": "ok", "project": proj}
+
+
+@app.post("/api/rellybee/projects/{project_id}/advance")
+async def rellybee_advance(project_id: str) -> dict[str, Any]:
+    updated = await advance_rellybee_project(project_id)
+    if not updated:
+        raise HTTPException(status_code=404, detail="RellyBee project not found")
+    return {"status": "ok", "project": updated}
+
+
+@app.post("/api/rellybee/projects/{project_id}/approve")
+async def rellybee_approve(project_id: str) -> dict[str, Any]:
+    updated = await approve_rellybee_project(project_id)
+    if not updated:
+        raise HTTPException(status_code=404, detail="RellyBee project not found")
+    return {"status": "ok", "project": updated}
+
+
+@app.post("/api/rellybee/agents/{agent_id}/toggle")
+async def rellybee_toggle_agent(agent_id: str) -> dict[str, Any]:
+    updated = await toggle_rellybee_agent(agent_id)
+    if not updated:
+        raise HTTPException(status_code=404, detail="RellyBee agent not found")
+    return {"status": "ok", "agent": updated}
+
+
 @app.get("/api/media/movies/latest")
 async def get_latest_movies(
     sort_by: str = "primary_release_date.desc",
@@ -358,48 +447,7 @@ async def receive_revenue_webhook(
     request: Request,
     x_webhook_secret: Optional[str] = Header(default=None),
 ) -> dict[str, Any]:
-    cfg = get_settings()
-    if cfg.WEBHOOK_SECRET and cfg.WEBHOOK_SECRET != "dev-webhook-secret":
-        if x_webhook_secret != cfg.WEBHOOK_SECRET:
-            raise HTTPException(status_code=401, detail="Invalid webhook secret")
-
-    payload: dict[str, Any] = await request.json()
-
-    # Normalize Lemon Squeezy, Razorpay, RapidAPI, or generic JSON payloads
-    provider = "other"
-    product_name = payload.get("product_name") or payload.get("name") or "AI Micro-Product"
-    amount_inr = float(payload.get("amount_inr") or 399.0)
-    event_type = payload.get("event_type", "subscription")
-    customer_hint = payload.get("customer_hint") or "customer"
-
-    if "meta" in payload and "event_name" in payload.get("meta", {}):
-        # Lemon Squeezy format
-        provider = "lemon_squeezy"
-        attrs = payload.get("data", {}).get("attributes", {})
-        product_name = attrs.get("product_name") or product_name
-        total_cents = attrs.get("total", 499)
-        amount_inr = round(float(total_cents) * 0.84, 2) if attrs.get("currency", "USD") == "USD" else float(total_cents) / 100
-        customer_hint = attrs.get("user_email", "lemon-customer")
-    elif "payload" in payload and "payment" in payload.get("payload", {}):
-        # Razorpay format
-        provider = "razorpay"
-        entity = payload["payload"]["payment"].get("entity", {})
-        amount_inr = float(entity.get("amount", 39900)) / 100.0
-        customer_hint = entity.get("email") or entity.get("contact") or "razorpay-user"
-        product_name = entity.get("description") or product_name
-    elif "subscription" in payload or payload.get("source") == "rapidapi":
-        provider = "rapidapi"
-        product_name = payload.get("api_name") or product_name
-        amount_inr = float(payload.get("amount_inr") or 399.0)
-
-    result = await record_revenue_event(
-        product_name=product_name,
-        amount_inr=amount_inr,
-        provider=provider,
-        event_type=event_type,
-        customer_hint=customer_hint,
-    )
-    return {"status": "recorded", **result}
+    raise HTTPException(410, detail="Generic revenue ingestion disabled. Use /api/webhooks/razorpay with provider signatures.")
 
 
 @app.post("/api/webhooks/simulate-sale")
@@ -416,6 +464,15 @@ async def simulate_sale() -> dict[str, Any]:
 
 @app.websocket("/ws/office")
 async def office_websocket(websocket: WebSocket) -> None:
+    protocols = websocket.headers.get("sec-websocket-protocol", "").split(",")
+    encoded = next((p.strip()[7:] for p in protocols if p.strip().startswith("office.")), "")
+    try:
+        token = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode()
+    except Exception:
+        token = ""
+    if not authorized(token):
+        await websocket.close(code=4401)
+        return
     await ws_manager.connect(websocket)
     try:
         while True:
@@ -425,3 +482,73 @@ async def office_websocket(websocket: WebSocket) -> None:
         ws_manager.disconnect(websocket)
     except Exception:
         ws_manager.disconnect(websocket)
+
+
+@app.get("/api/coding/builds")
+async def list_coding_builds() -> dict[str, Any]:
+    assert db_manager.db is not None
+    builds = await db_manager.db.coding_builds.find().sort("created_at", -1).limit(20).to_list(length=20)
+    return {"builds": [serialize_doc(b) for b in builds]}
+
+
+@app.post("/api/coding/build/{spec_id}")
+async def build_coding_package(spec_id: str) -> dict[str, Any]:
+    built = await build_product_from_spec(spec_id)
+    if not built:
+        raise HTTPException(status_code=404, detail="Product spec not found")
+    return {"status": "ok", "build": built}
+
+
+@app.get("/api/coding/download/{spec_id}")
+async def download_coding_zip(spec_id: str) -> Response:
+    assert db_manager.db is not None
+    build = serialize_doc(await db_manager.db.coding_builds.find_one({"spec_id": spec_id}))
+    if not build:
+        build = await build_product_from_spec(spec_id)
+    if not build:
+        raise HTTPException(status_code=404, detail="Product spec not found")
+    raw_bytes, filename = create_zip_bytes(build)
+    return Response(
+        content=raw_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/coding/from-requirement")
+async def coding_from_requirement(request: Request) -> dict[str, Any]:
+    body = await request.json()
+    req_text = (body.get("requirement") or "").strip()
+    if not req_text:
+        raise HTTPException(status_code=400, detail="Requirement text is required")
+    marketplace = body.get("marketplace", "auto")
+    result = await run_requirement_to_code_pipeline(req_text, marketplace)
+    return {"status": "ok", **result}
+
+
+@app.post("/api/manager/autopilot")
+async def trigger_master_autopilot() -> dict[str, Any]:
+    return await run_master_manager_cycle()
+
+
+@app.get("/api/twelvelabs/status")
+async def twelvelabs_status() -> dict[str, Any]:
+    return await twelvelabs_client.get_status()
+
+
+@app.post("/api/twelvelabs/index")
+async def twelvelabs_index(request: Request) -> dict[str, Any]:
+    body = await request.json()
+    video_url = (body.get("video_url") or "").strip()
+    if not video_url:
+        raise HTTPException(status_code=400, detail="video_url is required")
+    return await twelvelabs_client.index_video_url(video_url, body.get("index_id"))
+
+
+@app.post("/api/twelvelabs/analyze")
+async def twelvelabs_analyze(request: Request) -> dict[str, Any]:
+    body = await request.json()
+    video_id = (body.get("video_id") or "").strip()
+    if not video_id:
+        raise HTTPException(status_code=400, detail="video_id is required")
+    return await twelvelabs_client.analyze_video(video_id, body.get("prompt"))
